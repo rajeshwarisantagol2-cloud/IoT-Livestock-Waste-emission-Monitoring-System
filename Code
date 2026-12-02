@@ -1,0 +1,1342 @@
+#include <HX711.h>
+
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+#include <DHT.h>
+#include "HX711.h"
+
+// =====================================================
+// WIFI
+// =====================================================
+
+const char* WIFI_SSID = "Sgb";
+const char* WIFI_PASSWORD = "pannu24.";
+
+// =====================================================
+// THINGSPEAK
+// =====================================================
+
+const char* WRITE_API_KEY = "V6JLACO5TG52AQPZ";
+
+// =====================================================
+// TELEGRAM
+// =====================================================
+
+const char* BOT_TOKEN =
+  "8961812842:AAFaWm25hP4egDoS5Y8C_nRKEHiS50c0pyU";
+
+const char* CHAT_ID =
+  "6342106755";
+
+// =====================================================
+// PIN DEFINITIONS
+// =====================================================
+
+// DHT11
+#define DHT_PIN 4
+#define DHT_TYPE DHT11
+
+// MQ-135
+#define MQ135_PIN 34
+
+// MQ-4
+#define MQ4_PIN 35
+
+// HC-SR04
+#define TRIG_PIN 5
+#define ECHO_PIN 18
+
+// OLED
+#define OLED_SDA 21
+#define OLED_SCL 22
+
+// Buzzer
+#define BUZZER_PIN 27
+
+// HX711
+#define HX711_DT 19
+#define HX711_SCK 23
+
+// --- LED PINS ---
+#define RED_LED_MQ135_PIN        33  // Alert LED for MQ-135 Air Quality
+#define RED_LED_MQ4_GARBAGE_PIN  12  // Shared Alert LED for MQ-4 Methane & Ultrasonic Bin Level
+#define RED_LED_FOOD_PIN         13  // Alert LED for High Food Waste
+#define WHITE_LED_SHED_PIN       26  // White LED for Shed (Controlled via Telegram)
+
+// =====================================================
+// OLED
+// =====================================================
+
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+
+#define OLED_RESET -1
+#define OLED_ADDRESS 0x3C
+
+Adafruit_SSD1306 display(
+  SCREEN_WIDTH,
+  SCREEN_HEIGHT,
+  &Wire,
+  OLED_RESET
+);
+
+// =====================================================
+// SENSORS
+// =====================================================
+
+DHT dht(DHT_PIN, DHT_TYPE);
+
+HX711 scale;
+
+// =====================================================
+// LOAD CELL CALIBRATION
+// =====================================================
+
+float calibration_factor = 1300.56;
+
+// =====================================================
+// GARBAGE BIN
+// =====================================================
+
+// Distance from HC-SR04 to bottom of bin
+float BIN_HEIGHT = 15.5;
+
+// =====================================================
+// ALERT LIMITS
+// =====================================================
+
+// These are relative 0-100 values.
+// They are NOT actual PPM.
+
+#define MQ135_LIMIT 70
+#define MQ4_LIMIT 70
+
+#define GARBAGE_LIMIT 100
+
+#define FOOD_WASTE_LIMIT 400.0
+
+// =====================================================
+// TIMERS
+// =====================================================
+
+unsigned long lastThingSpeakUpdate = 0;
+unsigned long lastTelegramAlert = 0;
+unsigned long lastTelegramCheck = 0;
+
+// ThingSpeak every 20 seconds
+const unsigned long THINGSPEAK_INTERVAL = 20000;
+
+// Telegram alert every 5 minutes
+const unsigned long TELEGRAM_INTERVAL =
+  5UL * 60UL * 1000UL;
+
+// Check Telegram commands every 3 seconds
+const unsigned long TELEGRAM_CHECK_INTERVAL = 3000;
+
+// Telegram update offset
+long telegramUpdateOffset = 0;
+
+// =====================================================
+// CURRENT SENSOR VALUES
+// =====================================================
+
+float currentTemperature = 0;
+float currentHumidity = 0;
+
+int currentMQ135 = 0;
+int currentMQ4 = 0;
+
+float currentDistance = -1;
+int currentGarbageLevel = -1;
+
+float currentWeight = 0;
+
+bool currentAlert = false;
+
+// Track White LED State
+bool shedLedState = false;
+
+// =====================================================
+// SETUP
+// =====================================================
+
+void setup() {
+
+  Serial.begin(9600);
+
+  delay(1000);
+
+  Serial.println();
+  Serial.println("========================================");
+  Serial.println("   IOT LIVESTOCK & WASTE MONITORING");
+  Serial.println("========================================");
+
+  // ===================================================
+  // LED PINS SETUP
+  // ===================================================
+
+  pinMode(RED_LED_MQ135_PIN, OUTPUT);
+  pinMode(RED_LED_MQ4_GARBAGE_PIN, OUTPUT);
+  pinMode(RED_LED_FOOD_PIN, OUTPUT);
+  pinMode(WHITE_LED_SHED_PIN, OUTPUT);
+
+  digitalWrite(RED_LED_MQ135_PIN, LOW);
+  digitalWrite(RED_LED_MQ4_GARBAGE_PIN, LOW);
+  digitalWrite(RED_LED_FOOD_PIN, LOW);
+  digitalWrite(WHITE_LED_SHED_PIN, LOW);
+
+  // ===================================================
+  // DHT11
+  // ===================================================
+
+  dht.begin();
+
+  // ===================================================
+  // HC-SR04
+  // ===================================================
+
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+
+  // ===================================================
+  // BUZZER
+  // ===================================================
+
+  pinMode(BUZZER_PIN, OUTPUT);
+
+  digitalWrite(
+    BUZZER_PIN,
+    LOW
+  );
+
+  // ===================================================
+  // HX711
+  // ===================================================
+
+  scale.begin(
+    HX711_DT,
+    HX711_SCK
+  );
+
+  scale.set_scale(
+    calibration_factor
+  );
+
+  delay(1000);
+
+  Serial.println(
+    "Taring load cell..."
+  );
+
+  scale.tare();
+
+  Serial.println(
+    "Load cell ready."
+  );
+
+  // ===================================================
+  // OLED
+  // ===================================================
+
+  Wire.begin(
+    OLED_SDA,
+    OLED_SCL
+  );
+
+  if (
+    display.begin(
+      SSD1306_SWITCHCAPVCC,
+      OLED_ADDRESS
+    )
+  ) {
+
+    Serial.println(
+      "OLED: OK"
+    );
+
+    display.clearDisplay();
+
+    display.setTextColor(
+      SSD1306_WHITE
+    );
+
+    display.setTextSize(1);
+
+    display.setCursor(10, 10);
+
+    display.println(
+      "IOT MONITORING"
+    );
+
+    display.setCursor(10, 30);
+
+    display.println(
+      "STARTING..."
+    );
+
+    display.display();
+
+  } else {
+
+    Serial.println(
+      "OLED: NOT FOUND"
+    );
+  }
+
+  // ===================================================
+  // WIFI
+  // ===================================================
+
+  Serial.println();
+
+  Serial.print(
+    "Connecting to WiFi"
+  );
+
+  WiFi.begin(
+    WIFI_SSID,
+    WIFI_PASSWORD
+  );
+
+  int attempts = 0;
+
+  while (
+    WiFi.status() != WL_CONNECTED &&
+    attempts < 30
+  ) {
+
+    delay(500);
+
+    Serial.print(".");
+
+    attempts++;
+  }
+
+  Serial.println();
+
+  if (
+    WiFi.status() == WL_CONNECTED
+  ) {
+
+    Serial.println(
+      "WiFi connected!"
+    );
+
+    Serial.print(
+      "IP address: "
+    );
+
+    Serial.println(
+      WiFi.localIP()
+    );
+
+  } else {
+
+    Serial.println(
+      "WiFi connection FAILED"
+    );
+  }
+
+  delay(2000);
+
+  // ===================================================
+  // TELEGRAM START MESSAGE
+  // ===================================================
+
+  sendTelegram(
+    "IoT Monitoring System started successfully.\n\n"
+    "Commands:\n"
+    "/status - View live sensor readings\n"
+    "/led_on - Turn Shed Light ON\n"
+    "/led_off - Turn Shed Light OFF"
+  );
+}
+
+// =====================================================
+// HC-SR04 DISTANCE
+// =====================================================
+
+float readDistance() {
+
+  digitalWrite(
+    TRIG_PIN,
+    LOW
+  );
+
+  delayMicroseconds(2);
+
+  digitalWrite(
+    TRIG_PIN,
+    HIGH
+  );
+
+  delayMicroseconds(10);
+
+  digitalWrite(
+    TRIG_PIN,
+    LOW
+  );
+
+  long duration =
+    pulseIn(
+      ECHO_PIN,
+      HIGH,
+      30000
+    );
+
+  if (
+    duration == 0
+  ) {
+
+    return -1;
+  }
+
+  float distance =
+    duration * 0.0343 / 2;
+
+  return distance;
+}
+
+// =====================================================
+// CALCULATE GARBAGE LEVEL
+// =====================================================
+
+int calculateGarbageLevel(
+  float distance
+) {
+
+  if (
+    distance < 0
+  ) {
+
+    return -1;
+  }
+
+  // Empty bin
+  if (
+    distance >= BIN_HEIGHT
+  ) {
+
+    return 0;
+  }
+
+  // Almost completely full
+  if (
+    distance <= 3
+  ) {
+
+    return 100;
+  }
+
+  float level =
+    (
+      (BIN_HEIGHT - distance)
+      / BIN_HEIGHT
+    ) * 100.0;
+
+  return constrain(
+    (int)level,
+    0,
+    100
+  );
+}
+
+// =====================================================
+// READ MQ SENSOR
+// =====================================================
+
+int readGasLevel(
+  int pin
+) {
+
+  int raw =
+    analogRead(pin);
+
+  int percentage =
+    map(
+      raw,
+      0,
+      4095,
+      0,
+      100
+    );
+
+  percentage =
+    constrain(
+      percentage,
+      0,
+      100
+    );
+
+  return percentage;
+}
+
+// =====================================================
+// OLED DISPLAY
+// =====================================================
+
+void updateOLED(
+  float temperature,
+  float humidity,
+  int mq135,
+  int mq4,
+  float distance,
+  float weight,
+  int garbageLevel,
+  bool alertCondition
+) {
+
+  display.clearDisplay();
+
+  display.setTextColor(
+    SSD1306_WHITE
+  );
+
+  display.setTextSize(1);
+
+  // ---------------------------------------------------
+  // TEMPERATURE
+  // ---------------------------------------------------
+
+  display.setCursor(0, 0);
+
+  display.print("T:");
+
+  if (
+    isnan(temperature)
+  ) {
+
+    display.print("ERR");
+
+  } else {
+
+    display.print(
+      temperature,
+      1
+    );
+
+    display.print("C");
+  }
+
+  // ---------------------------------------------------
+  // HUMIDITY
+  // ---------------------------------------------------
+
+  display.print(" H:");
+
+  if (
+    isnan(humidity)
+  ) {
+
+    display.print("ERR");
+
+  } else {
+
+    display.print(
+      humidity,
+      0
+    );
+
+    display.print("%");
+  }
+
+  // ---------------------------------------------------
+  // MQ135
+  // ---------------------------------------------------
+
+  display.setCursor(
+    0,
+    12
+  );
+
+  display.print(
+    "Air:"
+  );
+
+  display.print(
+    mq135
+  );
+
+  display.print(
+    "%"
+  );
+
+  // ---------------------------------------------------
+  // MQ4
+  // ---------------------------------------------------
+
+  display.setCursor(
+    64,
+    12
+  );
+
+  display.print(
+    "CH4:"
+  );
+
+  display.print(
+    mq4
+  );
+
+  display.print(
+    "%"
+  );
+
+  // ---------------------------------------------------
+  // GARBAGE
+  // ---------------------------------------------------
+
+  display.setCursor(
+    0,
+    24
+  );
+
+  display.print(
+    "Garbage:"
+  );
+
+  if (
+    garbageLevel >= 0
+  ) {
+
+    display.print(
+      garbageLevel
+    );
+
+    display.print(
+      "%"
+    );
+
+  } else {
+
+    display.print(
+      "ERR"
+    );
+  }
+
+  // ---------------------------------------------------
+  // FOOD WASTE
+  // ---------------------------------------------------
+
+  display.setCursor(
+    0,
+    36
+  );
+
+  display.print(
+    "Waste:"
+  );
+
+  display.print(
+    weight,
+    0
+  );
+
+  display.print(
+    "g"
+  );
+
+  // ---------------------------------------------------
+  // DISTANCE
+  // ---------------------------------------------------
+
+  display.setCursor(
+    0,
+    48
+  );
+
+  display.print(
+    "D:"
+  );
+
+  if (
+    distance >= 0
+  ) {
+
+    display.print(
+      distance,
+      1
+    );
+
+    display.print(
+      "cm"
+    );
+
+  } else {
+
+    display.print(
+      "ERR"
+    );
+  }
+
+  // ---------------------------------------------------
+  // STATUS
+  // ---------------------------------------------------
+
+  display.setCursor(
+    80,
+    48
+  );
+
+  if (
+    alertCondition
+  ) {
+
+    display.print(
+      "ALERT"
+    );
+
+  } else {
+
+    display.print(
+      "SAFE"
+    );
+  }
+
+  display.display();
+}
+
+// =====================================================
+// URL ENCODER
+// =====================================================
+
+String urlEncode(
+  String text
+) {
+
+  String encoded = "";
+
+  char c;
+  char code0;
+  char code1;
+
+  for (
+    int i = 0;
+    i < text.length();
+    i++
+  ) {
+
+    c =
+      text.charAt(i);
+
+    if (
+      isalnum(c)
+    ) {
+
+      encoded += c;
+
+    } else if (
+      c == ' '
+    ) {
+
+      encoded += "%20";
+
+    } else {
+
+      code1 =
+        (c & 0xF) + '0';
+
+      if (
+        (c & 0xF) > 9
+      ) {
+
+        code1 =
+          (c & 0xF)
+          - 10
+          + 'A';
+      }
+
+      c =
+        (c >> 4) & 0xF;
+
+      code0 =
+        c + '0';
+
+      if (
+        c > 9
+      ) {
+
+        code0 =
+          c - 10
+          + 'A';
+      }
+
+      encoded += "%";
+      encoded += code0;
+      encoded += code1;
+    }
+  }
+
+  return encoded;
+}
+
+// =====================================================
+// SEND TELEGRAM MESSAGE
+// =====================================================
+
+bool sendTelegram(
+  String message
+) {
+
+  if (
+    WiFi.status() != WL_CONNECTED
+  ) {
+
+    Serial.println(
+      "Telegram: WiFi not connected"
+    );
+
+    return false;
+  }
+
+  WiFiClientSecure client;
+
+  // For prototype testing
+  client.setInsecure();
+
+  HTTPClient https;
+
+  String url =
+    "https://api.telegram.org/bot";
+
+  url +=
+    BOT_TOKEN;
+
+  url +=
+    "/sendMessage?chat_id=";
+
+  url +=
+    CHAT_ID;
+
+  url +=
+    "&text=";
+
+  url +=
+    urlEncode(message);
+
+  if (
+    !https.begin(
+      client,
+      url
+    )
+  ) {
+
+    Serial.println(
+      "Telegram HTTPS connection failed"
+    );
+
+    return false;
+  }
+
+  int httpCode =
+    https.GET();
+
+  Serial.print(
+    "Telegram response: "
+  );
+
+  Serial.println(
+    httpCode
+  );
+
+  if (
+    httpCode > 0
+  ) {
+
+    String response =
+      https.getString();
+
+    Serial.println(
+      response
+    );
+  }
+
+  https.end();
+
+  return (
+    httpCode == 200
+  );
+}
+
+// =====================================================
+// CREATE POLISHED TELEGRAM REPORT
+// =====================================================
+
+String createSensorReport(
+  bool alertReport
+) {
+
+  String message = "";
+
+  // ===================================================
+  // HEADER
+  // ===================================================
+
+  if (
+    alertReport
+  ) {
+
+    message +=
+      "🚨 IoT MONITORING ALERT\n";
+
+  } else {
+
+    message +=
+      "📊 IoT SENSOR STATUS\n";
+  }
+
+  message +=
+    "━━━━━━━━━━━━━━━━━━━━\n\n";
+
+  // ===================================================
+  // ENVIRONMENT
+  // ===================================================
+
+  message +=
+    "🌡 ENVIRONMENT\n";
+
+  message +=
+    "Temperature: ";
+
+  if (
+    isnan(currentTemperature)
+  ) {
+
+    message +=
+      "ERROR";
+
+  } else {
+
+    message +=
+      String(
+        currentTemperature,
+        1
+      );
+
+    message +=
+      " °C";
+  }
+
+  message += "\n";
+
+  message +=
+    "Humidity: ";
+
+  if (
+    isnan(currentHumidity)
+  ) {
+
+    message +=
+      "ERROR";
+
+  } else {
+
+    message +=
+      String(
+        currentHumidity,
+        1
+      );
+
+    message +=
+      " %";
+  }
+
+  message +=
+    "\n\n";
+
+  // ===================================================
+  // GAS MONITORING
+  // ===================================================
+
+  message +=
+    "🫧 GAS MONITORING\n";
+
+  message +=
+    "MQ-135: ";
+
+  message +=
+    String(
+      currentMQ135
+    );
+
+  message +=
+    "% ";
+
+  if (
+    currentMQ135 >=
+    MQ135_LIMIT
+  ) {
+
+    message +=
+      "⚠️ HIGH";
+
+  } else {
+
+    message +=
+      "✅ NORMAL";
+  }
+
+  message +=
+    "\n";
+
+  message +=
+    "MQ-4 CH4: ";
+
+  message +=
+    String(
+      currentMQ4
+    );
+
+  message +=
+    "% ";
+
+  if (
+    currentMQ4 >=
+    MQ4_LIMIT
+  ) {
+
+    message +=
+      "⚠️ HIGH";
+
+  } else {
+
+    message +=
+      "✅ NORMAL";
+  }
+
+  message +=
+    "\n\n";
+
+  // ===================================================
+  // WASTE MONITORING
+  // ===================================================
+
+  message +=
+    "🗑 WASTE MONITORING\n";
+
+  message +=
+    "Garbage Level: ";
+
+  if (
+    currentGarbageLevel >= 0
+  ) {
+
+    message +=
+      String(
+        currentGarbageLevel
+      );
+
+    message +=
+      "% ";
+
+    if (
+      currentGarbageLevel >=
+      GARBAGE_LIMIT
+    ) {
+
+      message +=
+        "⚠️ FULL";
+
+    } else {
+
+      message +=
+        "✅ NORMAL";
+    }
+
+  } else {
+
+    message +=
+      "ERROR";
+  }
+
+  message +=
+    "\n";
+
+  message +=
+    "Bin Distance: ";
+
+  if (
+    currentDistance >= 0
+  ) {
+
+    message +=
+      String(
+        currentDistance,
+        1
+      );
+
+    message +=
+      " cm";
+
+  } else {
+
+    message +=
+      "ERROR";
+  }
+
+  message +=
+    "\n";
+
+  message +=
+    "Food Waste: ";
+
+  message +=
+    String(
+      currentWeight,
+      1
+    );
+
+  message +=
+    " g ";
+
+  if (
+    currentWeight >=
+    FOOD_WASTE_LIMIT
+  ) {
+
+    message +=
+      "⚠️ LIMIT";
+
+  } else {
+
+    message +=
+      "✅ NORMAL";
+  }
+
+  message +=
+    "\n\n";
+
+  // ===================================================
+  // SYSTEM STATUS
+  // ===================================================
+
+  message +=
+    "📊 SYSTEM STATUS\n";
+
+  if (
+    currentMQ135 >=
+    MQ135_LIMIT
+  ) {
+
+    message +=
+      "Air Quality: ⚠️ HIGH\n";
+
+  } else {
+
+    message +=
+      "Air Quality: ✅ NORMAL\n";
+  }
+
+  if (
+    currentMQ4 >=
+    MQ4_LIMIT
+  ) {
+
+    message +=
+      "Methane: ⚠️ HIGH\n";
+
+  } else {
+
+    message +=
+      "Methane: ✅ NORMAL\n";
+  }
+
+  if (
+    currentGarbageLevel >=
+    GARBAGE_LIMIT
+  ) {
+
+    message +=
+      "Garbage: ⚠️ FULL\n";
+
+  } else {
+
+    message +=
+      "Garbage: ✅ NORMAL\n";
+  }
+
+  if (
+    currentWeight >=
+    FOOD_WASTE_LIMIT
+  ) {
+
+    message +=
+      "Food Waste: ⚠️ LIMIT\n";
+
+  } else {
+
+    message +=
+      "Food Waste: ✅ NORMAL\n";
+  }
+
+  message +=
+    "\n";
+
+  // ===================================================
+  // BUZZER & SHED LIGHT STATUS
+  // ===================================================
+
+  bool gasWarning = (currentMQ135 >= MQ135_LIMIT || currentMQ4 >= MQ4_LIMIT);
+  bool binBuzzerTrigger = (currentGarbageLevel >= 80);
+
+  if (gasWarning || binBuzzerTrigger) {
+    message += "🔊 Buzzer: ON\n";
+  } else {
+    message += "🔊 Buzzer: OFF\n";
+  }
+
+  message += "💡 Shed Light: ";
+  message += shedLedState ? "ON\n" : "OFF\n";
+
+  // ===================================================
+  // ALERT INTERVAL
+  // ===================================================
+
+  if (
+    alertReport
+  ) {
+
+    message +=
+      "\n⏱ Updates: Every 5 minutes";
+  }
+
+  return message;
+}
+
+// =====================================================
+// SEND ALERT
+// =====================================================
+
+void sendAlert() {
+
+  String message =
+    createSensorReport(
+      true
+    );
+
+  sendTelegram(
+    message
+  );
+}
+
+// =====================================================
+// SEND STATUS
+// =====================================================
+
+void sendStatus() {
+
+  String message =
+    createSensorReport(
+      false
+    );
+
+  sendTelegram(
+    message
+  );
+}
+
+// =====================================================
+// CHECK TELEGRAM COMMANDS
+// =====================================================
+
+void checkTelegramCommands() {
+
+  if (
+    WiFi.status() != WL_CONNECTED
+  ) {
+
+    return;
+  }
+
+  if (
+    millis() -
+    lastTelegramCheck <
+    TELEGRAM_CHECK_INTERVAL
+  ) {
+
+    return;
+  }
+
+  lastTelegramCheck =
+    millis();
+
+  WiFiClientSecure client;
+
+  client.setInsecure();
+
+  HTTPClient https;
+
+  String url =
+    "https://api.telegram.org/bot";
+
+  url +=
+    BOT_TOKEN;
+
+  url +=
+    "/getUpdates?offset=";
+
+  url +=
+    String(
+      telegramUpdateOffset + 1
+    );
+
+  url +=
+    "&timeout=1";
+
+  if (
+    !https.begin(
+      client,
+      url
+    )
+  ) {
+
+    return;
+  }
+
+  int httpCode =
+    https.GET();
+
+  if (
+    httpCode != 200
+  ) {
+
+    https.end();
+
+    return;
+  }
+
+  String response =
+    https.getString();
+
+  https.end();
+
+  // ---------------------------------------------------
+  // /status COMMAND
+  // ---------------------------------------------------
+
+  if (
+    response.indexOf(
+      "\"text\":\"/status\""
+    ) >= 0
+  ) {
+
+    sendStatus();
+  }
+
+  // ---------------------------------------------------
+  // /led_on COMMAND
+  // ---------------------------------------------------
+
+  if (
+    response.indexOf(
+      "\"text\":\"/led_on\""
+    ) >= 0
+  ) {
+
+ 
